@@ -39,6 +39,7 @@ public struct DependencyInstaller: Sendable {
             env["WINEPREFIX"] = prefix.path
             env["WINE"] = wine64.path
             env["WINE64"] = wine64.path
+            env.merge(WineSync.environment(prefix: prefix)) { _, new in new }
             process.environment = env
             let pipe = Pipe()
             process.standardOutput = pipe
@@ -74,6 +75,7 @@ public struct DependencyInstaller: Sendable {
         var env = ProcessInfo.processInfo.environment
         env["WINEPREFIX"] = prefix.path
         env["WINEDEBUG"] = "-all"
+        env.merge(WineSync.environment(prefix: prefix)) { _, new in new }
         process.environment = env
         let pipe = Pipe()
         process.standardOutput = pipe

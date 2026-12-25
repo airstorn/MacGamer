@@ -48,10 +48,23 @@ public struct LaunchPlanner: Sendable {
         guard let steamPath = bottle.steamExePath else {
             throw MacGamerError.steamPathMissing
         }
+        let backend = preferredGraphicsBackend(bottle.backend)
+        if let installer = pendingInstaller(path: steamPath, bottle: bottle) {
+            return try makeCommand(
+                bottle: bottle,
+                windowsArgs: [installer.path],
+                workdir: installer.deletingLastPathComponent().path,
+                extraEnv: [:],
+                backend: backend,
+                hud: false,
+                virtualDesktop: nil,
+                desktopName: "mg-steam",
+                gameId: "steam-setup"
+            )
+        }
         let resolved = try resolveSteamExecutable(path: steamPath, bottle: bottle)
         let steamDir = URL(fileURLWithPath: resolved).deletingLastPathComponent()
         try SteamWebHelperFix.apply(steamDirectory: steamDir)
-        let backend = preferredGraphicsBackend(bottle.backend)
         return try makeCommand(
             bottle: bottle,
             windowsArgs: [resolved],
@@ -63,6 +76,36 @@ public struct LaunchPlanner: Sendable {
             desktopName: "mg-steam",
             gameId: "steam-client"
         )
+    }
+
+    public func planSteamShutdown(bottleId: String? = nil) throws -> LaunchCommand {
+        let bottle = try resolveSteamBottle(id: bottleId)
+        guard let steamPath = bottle.steamExePath else {
+            throw MacGamerError.steamPathMissing
+        }
+        let resolved = try resolveSteamExecutable(path: steamPath, bottle: bottle)
+        return try makeCommand(
+            bottle: bottle,
+            windowsArgs: [resolved, "-shutdown"],
+            workdir: URL(fileURLWithPath: resolved).deletingLastPathComponent().path,
+            extraEnv: [:],
+            backend: preferredGraphicsBackend(bottle.backend),
+            hud: false,
+            virtualDesktop: nil,
+            desktopName: "mg-steam",
+            gameId: "steam-shutdown"
+        )
+    }
+
+    /// The chosen SteamSetup.exe while Steam itself is not in the bottle yet.
+    private func pendingInstaller(path: String, bottle: BottleConfig) -> URL? {
+        let url = URL(fileURLWithPath: path)
+        guard url.lastPathComponent.lowercased() == "steamsetup.exe",
+              FileManager.default.fileExists(atPath: path),
+              !SetupGuide.isSteamInstalled(bottle, paths: paths) else {
+            return nil
+        }
+        return url
     }
 
     public func planSteamLaunch(
@@ -152,13 +195,12 @@ public struct LaunchPlanner: Sendable {
             return path
         }
         if name == "steamsetup.exe" {
-            let prefixSteam = paths.bottlePrefix(id: bottle.id)
-                .appendingPathComponent("drive_c/Program Files (x86)/Steam/steam.exe")
+            let prefixSteam = paths.installedSteam(bottleId: bottle.id)
             if FileManager.default.fileExists(atPath: prefixSteam.path) {
                 return prefixSteam.path
             }
             throw MacGamerError.steamPathInvalid(
-                "указан SteamSetup.exe, но steam.exe ещё не установлен пользователем в бутылке"
+                "Steam ещё не установлен. Откройте Steam, чтобы запустить установщик"
             )
         }
         throw MacGamerError.steamPathInvalid(path)
@@ -199,11 +241,10 @@ public struct LaunchPlanner: Sendable {
         if report.chip == "arm64" && !report.rosettaInstalled {
             throw MacGamerError.rosettaMissing
         }
-        let wineBinary = try runtimeStore.wine64URL()
         let info = try runtimeStore.installedInfo()
         let overlay = try runtimeStore.overlayURL(for: backend)
         if backend == .dxmt, let overlay {
-            try runtimeStore.deployDxmtNativeDLLs(overlayRoot: overlay, bottleId: bottle.id)
+            try runtimeStore.deployDxmtDLLs(overlayRoot: overlay, bottleId: bottle.id)
         }
         let backendEnv = try BackendOverlay.environment(
             backend: backend,
@@ -212,6 +253,8 @@ public struct LaunchPlanner: Sendable {
             gptkCapable: info.gptkCapable,
             gptkImported: report.gptkImported
         )
+        let runtimeRoot = try runtimeStore.variantRoot(for: backend)
+        let wineBinary = try runtimeStore.wine64URL(variant: runtimeRoot)
 
         let logDir = paths.logDirectory(gameId: gameId)
         try FileManager.default.createDirectory(at: logDir, withIntermediateDirectories: true)
@@ -220,17 +263,23 @@ public struct LaunchPlanner: Sendable {
         let stamp = formatter.string(from: Date()).replacingOccurrences(of: ":", with: "-")
         let logPath = logDir.appendingPathComponent("\(stamp).log").path
 
-        let runtimeRoot = paths.runtimeDirectory(id: info.id)
         var environment: [String: String] = [
             "WINEPREFIX": paths.bottlePrefix(id: bottle.id).path,
             "WINEDEBUG": "-all",
             "WINEDLLOVERRIDES": backendEnv.overrides,
-            "CX_ROOT": runtimeRoot.path
+            "CX_ROOT": runtimeRoot.path,
+            SteamSession.profileVariable: SteamSession.profile(
+                backend: backend,
+                hud: hud,
+                desktop: virtualDesktop
+            )
         ]
-        if let server = try runtimeStore.wineServerURL() {
+        let server = wineBinary.deletingLastPathComponent().appendingPathComponent("wineserver")
+        if FileManager.default.isExecutableFile(atPath: server.path) {
             environment["WINESERVER"] = server.path
         }
         environment["WINELOADER"] = wineBinary.path
+        environment.merge(WineSync.environment(prefix: paths.bottlePrefix(id: bottle.id))) { _, new in new }
         let runtimeLib = runtimeRoot.appendingPathComponent("lib", isDirectory: true)
         let runtimeLib64 = runtimeRoot.appendingPathComponent("lib64", isDirectory: true)
         var fallbackParts: [String] = []
@@ -252,7 +301,7 @@ public struct LaunchPlanner: Sendable {
             environment["SSL_CERT_FILE"] = ca
             environment["CURL_CA_BUNDLE"] = ca
         }
-        if let wineDll = try runtimeStore.wineDllPath() {
+        if let wineDll = runtimeStore.wineDllPath(root: runtimeRoot) {
             let prepend = backendEnv.dllPathPrepend.map { "\($0):" } ?? ""
             environment["WINEDLLPATH"] = prepend + wineDll
         } else if let prepend = backendEnv.dllPathPrepend {

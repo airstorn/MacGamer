@@ -59,7 +59,7 @@ struct MacGamerCLI {
         macgamer steam sync
         macgamer game set --app <id> [--backend dxmt|dxvk|d3dmetal|wined3d|bottle] [--hud on|off] [--desktop 1920x1080|off]
         macgamer run --exe <path> --bottle <id> [--backend dxmt|dxvk|d3dmetal|wined3d] [--hud|--no-hud] [--desktop 1920x1080|off] [--dry-run]
-        macgamer run --app <steamAppId> [--backend dxmt|dxvk|d3dmetal|wined3d|bottle] [--hud|--no-hud] [--desktop 1920x1080|off] [--dry-run]
+        macgamer run --app <steamAppId> [--backend dxmt|dxvk|d3dmetal|wined3d|bottle] [--hud|--no-hud] [--desktop 1920x1080|off] [--restart-steam] [--dry-run]
         macgamer backend set --bottle <id> --backend <name>
         macgamer deps vcrun2022 --bottle <id> [--installer <path>] [--dry-run]
         macgamer gptk import <dmg-or-lib-root>
@@ -195,7 +195,7 @@ struct MacGamerCLI {
         let planner = LaunchPlanner(paths: paths)
         let hud = hudOverride(in: args)
         let desktop = try desktopOverride(in: args)
-        let command: LaunchCommand
+        var command: LaunchCommand
         if let app = value(for: "--app", in: args), let appId = Int(app) {
             let backendFlag = value(for: "--backend", in: args)
             let useBottleBackend = backendFlag == "bottle"
@@ -229,6 +229,23 @@ struct MacGamerCLI {
             return
         }
         let wait = value(for: "--exe", in: args) != nil
+        if !wait {
+            let session = SteamSession(planner: planner)
+            switch session.state(for: command) {
+            case .ready:
+                break
+            case .gameRunning:
+                throw MacGamerError.steamGameRunning
+            case .needsRestart:
+                guard args.contains("--restart-steam") else {
+                    throw MacGamerError.steamNeedsRestart
+                }
+                try session.shutdown()
+                command.environment.merge(
+                    WineSync.environment(prefix: URL(fileURLWithPath: command.winePrefix))
+                ) { _, new in new }
+            }
+        }
         let result = try ProcessLauncher().run(command, wait: wait)
         print("exit=\(result.exitCode)")
         print(result.logPath)

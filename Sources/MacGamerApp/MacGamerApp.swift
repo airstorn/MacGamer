@@ -10,34 +10,42 @@ struct MacGamerApp: App {
     }
 
     var body: some Scene {
-        WindowGroup("MacGamer") {
-            Group {
-                if model.setupStatus.step == .ready {
-                    ContentView()
-                } else {
-                    SetupWizardView()
+        Window("MacGamer", id: "main") {
+            RootView()
+                .environmentObject(model)
+                .frame(minWidth: 760, minHeight: 520)
+                .onAppear {
+                    NSApp.activate(ignoringOtherApps: true)
                 }
-            }
-            .environmentObject(model)
-            .frame(minWidth: 900, minHeight: 560)
-            .onAppear {
-                NSApp.activate(ignoringOtherApps: true)
-            }
         }
-        .defaultSize(width: 1040, height: 680)
+        .defaultSize(width: 960, height: 660)
         .windowResizability(.contentMinSize)
         .commands {
             CommandMenu("Steam") {
-                Button("Открыть Steam") {
-                    model.openSteam()
-                }
-                .keyboardShortcut("s", modifiers: [.command])
-                .disabled(model.setupStatus.step != .ready && model.steamPathInput.isEmpty)
-                Button("Синхронизировать библиотеку") {
-                    model.syncSteam()
-                }
-                .disabled(model.setupStatus.step != .ready)
+                Button("Открыть Steam") { model.openSteam() }
+                    .keyboardShortcut("s", modifiers: [.command])
+                    .disabled(model.setupStatus.step != .ready || model.isLaunching)
+                Button("Обновить библиотеку") { model.syncSteam() }
+                    .keyboardShortcut("r", modifiers: [.command])
+                    .disabled(model.setupStatus.step != .ready)
             }
+        }
+
+        Settings {
+            SettingsView()
+                .environmentObject(model)
+        }
+    }
+}
+
+struct RootView: View {
+    @EnvironmentObject private var model: AppModel
+
+    var body: some View {
+        if model.setupStatus.step == .ready {
+            ContentView()
+        } else {
+            SetupWizardView()
         }
     }
 }

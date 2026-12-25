@@ -7,6 +7,7 @@ public final class SteamLibrary: @unchecked Sendable {
     private let watchQueue = DispatchQueue(label: "MacGamer.SteamLibrary.watch")
     private var watchTimer: DispatchSourceTimer?
     private var watchedBottleId: String?
+    private var watchFingerprint: [String] = []
 
     public init(paths: AppPaths = AppPaths()) {
         self.paths = paths
@@ -56,12 +57,17 @@ public final class SteamLibrary: @unchecked Sendable {
         stopWatching()
         let bottle = try resolveBottle(id: bottleId)
         watchedBottleId = bottle.id
+        watchFingerprint = fingerprint(bottle: bottle)
         _ = try sync(bottleId: bottle.id)
 
         let timer = DispatchSource.makeTimerSource(queue: watchQueue)
         timer.schedule(deadline: .now() + 1.0, repeating: 1.5)
         timer.setEventHandler { [weak self] in
-            guard let self, let id = self.watchedBottleId else { return }
+            guard let self, let id = self.watchedBottleId,
+                  let bottle = try? self.bottleStore.load(id: id) else { return }
+            let current = self.fingerprint(bottle: bottle)
+            guard current != self.watchFingerprint else { return }
+            self.watchFingerprint = current
             _ = try? self.sync(bottleId: id)
             if let onChange {
                 DispatchQueue.main.async(execute: onChange)
@@ -94,6 +100,33 @@ public final class SteamLibrary: @unchecked Sendable {
             }
         }
         return manifests
+    }
+
+    /// Changes whenever a file the library depends on is added, removed or rewritten.
+    func fingerprint(bottle: BottleConfig) -> [String] {
+        let folders = (try? libraryFolders(bottle: bottle)) ?? []
+        var files = [
+            paths.libraryFile,
+            paths.bottleConfig(id: bottle.id),
+            paths.installedSteam(bottleId: bottle.id)
+        ]
+        for folder in folders {
+            files += steamappsFiles(in: folder)
+        }
+        return files.map { url in
+            var info = stat()
+            guard stat(url.path, &info) == 0 else { return url.path }
+            let modified = info.st_mtimespec
+            return "\(url.path)|\(info.st_ino)|\(info.st_size)|\(modified.tv_sec).\(modified.tv_nsec)"
+        }.sorted()
+    }
+
+    private func steamappsFiles(in folder: URL) -> [URL] {
+        let steamapps = folder.path.hasSuffix("steamapps")
+            ? folder
+            : folder.appendingPathComponent("steamapps", isDirectory: true)
+        let files = (try? FileManager.default.contentsOfDirectory(at: steamapps, includingPropertiesForKeys: nil)) ?? []
+        return files.filter { ["acf", "vdf"].contains($0.pathExtension) }
     }
 
     private func resolveBottle(id: String?) throws -> BottleConfig {

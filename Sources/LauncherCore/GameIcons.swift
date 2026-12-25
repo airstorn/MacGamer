@@ -53,6 +53,20 @@ public enum GameIcons {
         .map(\.1)
     }
 
+    /// The wide artwork Steam shows at the top of a game page, if the client has downloaded it.
+    public static func hero(appId: Int, steamRoots: [URL]) -> URL? {
+        let fm = FileManager.default
+        for root in steamRoots {
+            let folder = root.appendingPathComponent("appcache/librarycache/\(appId)", isDirectory: true)
+            var files: [URL] = []
+            appendImages(in: folder, depth: 0, into: &files, fm: fm)
+            if let hero = files.first(where: { $0.lastPathComponent == "library_hero.jpg" }) {
+                return hero
+            }
+        }
+        return nil
+    }
+
     public static func remoteURLs(appId: Int) -> [URL] {
         let id = String(appId)
         return [

@@ -51,14 +51,115 @@ final class LauncherCoreTests: XCTestCase {
         let bottles = [
             BottleConfig(name: "Steam", role: .steam, steamExePath: nil)
         ]
-        XCTAssertEqual(SetupGuide.status(doctor: doctorReport(), bottles: bottles).step, .steam)
+        XCTAssertEqual(
+            SetupGuide.status(doctor: doctorReport(), bottles: bottles, paths: temporaryPaths()).step,
+            .steam
+        )
     }
 
-    func testSetupGuideReadyWhenSteamConfigured() {
+    func testSteamSetupRunsUntilSteamIsInstalled() throws {
+        let (paths, bottle, _) = try seededSteamBottle()
+        let store = BottleStore(paths: paths)
+        let setup = paths.root.appendingPathComponent("SteamSetup.exe")
+        try Data().write(to: setup)
+        try store.setSteamPath(id: bottle.id, path: setup.path)
+        let planner = LaunchPlanner(paths: paths)
+
+        let pending = SetupGuide.status(doctor: doctorReport(), bottles: try store.list(), paths: paths)
+        XCTAssertEqual(pending.step, .steam)
+        XCTAssertEqual(pending.title, "Установите Steam")
+        XCTAssertEqual(try planner.planSteamOpen().arguments, [setup.path])
+
+        let steam = paths.installedSteam(bottleId: bottle.id)
+        try FileManager.default.createDirectory(at: steam.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data().write(to: steam)
+        XCTAssertEqual(
+            SetupGuide.status(doctor: doctorReport(), bottles: try store.list(), paths: paths).step,
+            .ready
+        )
+        XCTAssertEqual(try planner.planSteamOpen().arguments, [steam.path])
+        let config = steam.deletingLastPathComponent().appendingPathComponent("Steam.cfg")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: config.path), "blocks the first client download")
+    }
+
+    func testVariantsKeepBackendsApart() throws {
+        let (paths, bottle, _) = try seededSteamBottle()
+        let fm = FileManager.default
+        let store = RuntimeStore(paths: paths)
+        let root = paths.runtimeDirectory(id: try store.installedInfo().id)
+        let lib = root.appendingPathComponent("wine/lib/wine/x86_64-windows", isDirectory: true)
+        try fm.createDirectory(at: lib, withIntermediateDirectories: true)
+        try Data("wine".utf8).write(to: lib.appendingPathComponent("d3d11.dll"))
+        for overlay in ["dxmt/v0.80", "dxvk/v1.10.3"] {
+            try Data(overlay.utf8).write(
+                to: root.appendingPathComponent("overlays/\(overlay)/x86_64-windows/d3d11.dll")
+            )
+        }
+
+        let planner = LaunchPlanner(paths: paths)
+        for (backend, expected) in [
+            (GraphicsBackend.dxmt, "dxmt/v0.80"), (.dxvk, "dxvk/v1.10.3"), (.wined3d, "wine"), (.dxmt, "dxmt/v0.80")
+        ] {
+            let command = try planner.planSteamLaunch(appId: 570, bottleId: bottle.id, backend: backend)
+            let wine = URL(fileURLWithPath: command.executable)
+            let dll = wine.deletingLastPathComponent().deletingLastPathComponent()
+                .appendingPathComponent("lib/wine/x86_64-windows/d3d11.dll")
+            XCTAssertEqual(try String(contentsOf: dll, encoding: .utf8), expected)
+        }
+        XCTAssertEqual(try String(contentsOf: lib.appendingPathComponent("d3d11.dll"), encoding: .utf8), "wine")
+    }
+
+    func testSteamRestartsOnlyWhenSettingsDiffer() {
+        let dxmt = SteamSession.profile(backend: .dxmt, hud: false, desktop: nil)
+        let dxvk = SteamSession.profile(backend: .dxvk, hud: false, desktop: nil)
+        let steam = WineProcess(
+            arguments: ["wine64", "/prefix/drive_c/Program Files (x86)/Steam/Steam.exe"],
+            environment: [SteamSession.profileVariable: dxmt]
+        )
+        let game = WineProcess(
+            arguments: [#"C:\Program Files (x86)\Steam\steamapps\common\Isaac\isaac-ng.exe"#],
+            environment: [:]
+        )
+        let untagged = WineProcess(arguments: ["wine64", #"C:\Steam\steam.exe"#], environment: [:])
+
+        XCTAssertEqual(SteamSession.state(processes: [], profile: dxvk), .ready)
+        XCTAssertEqual(SteamSession.state(processes: [steam, game], profile: dxmt), .ready)
+        XCTAssertEqual(SteamSession.state(processes: [steam], profile: dxvk), .needsRestart)
+        XCTAssertEqual(SteamSession.state(processes: [steam, game], profile: dxvk), .gameRunning)
+        XCTAssertEqual(SteamSession.state(processes: [untagged], profile: dxmt), .needsRestart)
+    }
+
+    func testWineProcessParsesKernelArguments() {
+        // Wine shifts its loader out of argv without updating argc, so argc covers one variable too many.
+        let running = "/tmp/winetemp-1/wine64\0\0\0C:\\a b\\Steam.exe\0WINESERVER=/s\0WINEPREFIX=/p=q\0X=\0"
+        let starting = "/bin/wine64\0/bin/wine64\0/a b/Steam.exe\0WINEPREFIX=/p=q\0"
+        for text in [running, starting] {
+            let process = WineProcess.parse(([2, 0, 0, 0] + Array(text.utf8))[...])
+            XCTAssertEqual(process?.isSteam, true)
+            XCTAssertEqual(process?.environment["WINEPREFIX"], "/p=q")
+        }
+        let desktop = "/bin/wine64\0explorer\0/desktop=mg-1,800x700\0/a/steam.exe\0WINEPREFIX=/p\0"
+        XCTAssertEqual(WineProcess.parse(([3, 0, 0, 0] + Array(desktop.utf8))[...])?.isSteam, false)
+    }
+
+    func testResourcesComeFromAppBundle() throws {
+        let resources = temporaryPaths().root.appendingPathComponent("MacGamer.app/Contents/Resources", isDirectory: true)
+        XCTAssertNil(Resources.locate(in: [nil, resources]))
+        let bundle = resources.appendingPathComponent("MacGamer_LauncherCore.bundle", isDirectory: true)
+        try FileManager.default.createDirectory(at: bundle, withIntermediateDirectories: true)
+        try Data("{}".utf8).write(to: bundle.appendingPathComponent("runtime.json"))
+        XCTAssertNotNil(Resources.locate(in: [nil, resources])?.url(forResource: "runtime", withExtension: "json"))
+    }
+
+    func testSetupGuideReadyWhenSteamConfigured() throws {
+        let paths = temporaryPaths()
+        try paths.ensureLayout()
+        let steam = paths.root.appendingPathComponent("steam.exe")
+        try Data().write(to: steam)
         let bottles = [
-            BottleConfig(name: "Steam", role: .steam, steamExePath: "/tmp/steam.exe")
+            BottleConfig(name: "Steam", role: .steam, steamExePath: steam.path)
         ]
-        let status = SetupGuide.status(doctor: doctorReport(), bottles: bottles)
+        let status = SetupGuide.status(doctor: doctorReport(), bottles: bottles, paths: paths)
         XCTAssertEqual(status.step, .ready)
         XCTAssertEqual(status.title, "Готово к играм")
     }
@@ -161,6 +262,37 @@ final class LauncherCoreTests: XCTestCase {
                 || command.environment["WINEDLLPATH_PREPEND"] != nil
         )
         XCTAssertTrue(command.environment["WINEDLLOVERRIDES"]?.contains("d3d11=n,b") == true)
+    }
+
+    func testMsyncFollowsRunningServer() {
+        XCTAssertEqual(WineSync.environment(server: .stopped), ["WINEMSYNC": "1"])
+        XCTAssertEqual(WineSync.environment(server: .running(msync: true)), ["WINEMSYNC": "1"])
+        XCTAssertEqual(WineSync.environment(server: .running(msync: false)), ["WINEMSYNC": "0"])
+    }
+
+    func testLaunchEnablesMsyncWhenServerIsStopped() throws {
+        let (paths, bottle, _) = try seededSteamBottle()
+        XCTAssertEqual(WineSync.serverState(prefix: paths.bottlePrefix(id: bottle.id)), .stopped)
+        let command = try LaunchPlanner(paths: paths).planSteamLaunch(appId: 570, bottleId: bottle.id)
+        XCTAssertEqual(command.environment["WINEMSYNC"], "1")
+    }
+
+    func testFingerprintChangesOnlyWithLibraryFiles() throws {
+        let (paths, bottle, _) = try seededSteamBottle()
+        let steam = SteamLibrary(paths: paths)
+        let steamapps = paths.bottlePrefix(id: bottle.id)
+            .appendingPathComponent("drive_c/Program Files (x86)/Steam/steamapps", isDirectory: true)
+        try FileManager.default.createDirectory(at: steamapps, withIntermediateDirectories: true)
+        let manifest = steamapps.appendingPathComponent("appmanifest_570.acf")
+        try FileManager.default.copyItem(at: fixtureURL("appmanifest_570.acf"), to: manifest)
+        _ = try steam.sync(bottleId: bottle.id)
+
+        let synced = steam.fingerprint(bottle: bottle)
+        _ = try steam.sync(bottleId: bottle.id)
+        XCTAssertEqual(steam.fingerprint(bottle: bottle), synced)
+
+        try FileManager.default.removeItem(at: manifest)
+        XCTAssertNotEqual(steam.fingerprint(bottle: bottle), synced)
     }
 
     func testSteamLaunchApplLaunch() throws {
@@ -313,6 +445,16 @@ final class LauncherCoreTests: XCTestCase {
         XCTAssertEqual(kept.backend, .dxvk)
         XCTAssertTrue(kept.hud)
         XCTAssertEqual(kept.virtualDesktop, VirtualDesktop(width: 1600, height: 900))
+    }
+
+    func testGameHeroIsFoundInHashedFolderAndSkipsBlur() throws {
+        let root = temporaryPaths().root
+        let folder = root.appendingPathComponent("appcache/librarycache/570/abc", isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        try Data([1]).write(to: folder.appendingPathComponent("library_hero_blur.jpg"))
+        XCTAssertNil(GameIcons.hero(appId: 570, steamRoots: [root]))
+        try Data([1]).write(to: folder.appendingPathComponent("library_hero.jpg"))
+        XCTAssertEqual(GameIcons.hero(appId: 570, steamRoots: [root])?.lastPathComponent, "library_hero.jpg")
     }
 
     func testGameIconPrefersClientIcon() throws {

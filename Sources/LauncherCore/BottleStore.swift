@@ -107,12 +107,18 @@ public final class BottleStore: @unchecked Sendable {
         var env = ProcessInfo.processInfo.environment
         env["WINEPREFIX"] = prefix.path
         env["WINEDEBUG"] = "-all"
+        env.merge(WineSync.environment(prefix: prefix)) { _, new in new }
         process.environment = env
         let out = Pipe()
         process.standardOutput = out
         process.standardError = out
         try process.run()
         process.waitUntilExit()
+        // wineserver writes the registry when it shuts down, a few seconds after wineboot returns.
+        let deadline = Date().addingTimeInterval(process.terminationStatus == 0 ? 30 : 0)
+        while !isHealthy(id: bottleId), Date() < deadline {
+            Thread.sleep(forTimeInterval: 0.2)
+        }
         if isHealthy(id: bottleId) {
             return
         }

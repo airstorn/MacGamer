@@ -11,7 +11,7 @@ public final class RuntimeStore: @unchecked Sendable {
     }
 
     public func loadManifest() throws -> RuntimeManifest {
-        if let url = Bundle.module.url(forResource: "runtime", withExtension: "json") {
+        if let url = Resources.bundle.url(forResource: "runtime", withExtension: "json") {
             let data = try Data(contentsOf: url)
             return try JSONDecoder().decode(RuntimeManifest.self, from: data)
         }
@@ -74,9 +74,40 @@ public final class RuntimeStore: @unchecked Sendable {
         return nil
     }
 
-    public func wineDllPath() throws -> String? {
+    /// Returns the runtime clone that loads the given backend, creating it on first use.
+    public func variantRoot(for backend: GraphicsBackend) throws -> URL {
         let info = try installedInfo()
         let root = paths.runtimeDirectory(id: info.id)
+        let component = try loadManifest().components.wine
+        let downloaded = paths.downloads.appendingPathComponent(component.archive)
+        let variants = RuntimeVariants(
+            runtimeRoot: root,
+            wineBinary: Self.relativePath(of: try wine64URL(), under: root),
+            dxmtOverlay: try overlayURL(for: .dxmt),
+            archive: Self.bundledWineArchive(named: component.archive)
+                ?? (FileManager.default.fileExists(atPath: downloaded.path) ? downloaded : nil)
+        )
+        return try variants.prepare(backend: backend, overlay: try overlayURL(for: backend))
+    }
+
+    public func wine64URL(variant: URL) throws -> URL {
+        let root = paths.runtimeDirectory(id: try installedInfo().id)
+        return variant.appendingPathComponent(Self.relativePath(of: try wine64URL(), under: root))
+    }
+
+    private static func relativePath(of url: URL, under root: URL) -> String {
+        let prefix = root.standardizedFileURL.path + "/"
+        let path = url.standardizedFileURL.path
+        return path.hasPrefix(prefix) ? String(path.dropFirst(prefix.count)) : path
+    }
+
+    static func wineLibrary(under root: URL) -> URL? {
+        ["lib/wine", "usr/local/lib/wine"]
+            .map { root.appendingPathComponent($0, isDirectory: true) }
+            .first { FileManager.default.fileExists(atPath: $0.path) }
+    }
+
+    public func wineDllPath(root: URL) -> String? {
         let candidates = [
             root.appendingPathComponent("lib/wine", isDirectory: true),
             root.appendingPathComponent("usr/local/lib/wine", isDirectory: true),
@@ -178,7 +209,6 @@ public final class RuntimeStore: @unchecked Sendable {
             progress: progress
         )
 
-        try Self.mergeDxmtBuiltinIntoWine(runtimeRoot: dest, progress: progress)
         try Self.verifyMacdrvFunctions(runtimeRoot: dest)
 
         let info = InstalledRuntimeInfo(
@@ -285,14 +315,14 @@ public final class RuntimeStore: @unchecked Sendable {
         let name = fileURL.deletingPathExtension().lastPathComponent
         let subdirectories = [nil, "BundledRuntime"]
         for subdirectory in subdirectories {
-            if let url = Bundle.module.url(
+            if let url = Resources.bundle.url(
                 forResource: name,
                 withExtension: ext.isEmpty ? nil : ext,
                 subdirectory: subdirectory
             ) {
                 return url
             }
-            if let url = Bundle.module.url(forResource: filename, withExtension: nil, subdirectory: subdirectory) {
+            if let url = Resources.bundle.url(forResource: filename, withExtension: nil, subdirectory: subdirectory) {
                 return url
             }
         }
@@ -315,12 +345,12 @@ public final class RuntimeStore: @unchecked Sendable {
         return hasher.finalize().map { String(format: "%02x", $0) }.joined()
     }
 
-    public static func extract(archive: URL, to destination: URL) throws {
+    public static func extract(archive: URL, to destination: URL, members: [String] = []) throws {
         let fm = FileManager.default
         try fm.createDirectory(at: destination, withIntermediateDirectories: true)
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/usr/bin/tar")
-        process.arguments = ["-xf", archive.path, "-C", destination.path]
+        process.arguments = ["-xf", archive.path, "-C", destination.path] + members
         let err = Pipe()
         process.standardError = err
         try process.run()
@@ -331,66 +361,24 @@ public final class RuntimeStore: @unchecked Sendable {
         }
     }
 
-    public func deployDxmtNativeDLLs(overlayRoot: URL, bottleId: String) throws {
+    /// Wine finds a builtin DLL only if the prefix has a file with that name, and winemetal.dll is not part of Wine.
+    public func deployDxmtDLLs(overlayRoot: URL, bottleId: String) throws {
         let fm = FileManager.default
-        let system32 = paths.bottlePrefix(id: bottleId)
-            .appendingPathComponent("drive_c/windows/system32", isDirectory: true)
-        try fm.createDirectory(at: system32, withIntermediateDirectories: true)
-        let windows = overlayRoot.appendingPathComponent("x86_64-windows", isDirectory: true)
-        guard fm.fileExists(atPath: windows.path) else { return }
-        for name in ["d3d11.dll", "dxgi.dll", "d3d10core.dll", "winemetal.dll"] {
-            let src = windows.appendingPathComponent(name)
-            guard fm.fileExists(atPath: src.path) else { continue }
-            let dst = system32.appendingPathComponent(name)
-            if fm.fileExists(atPath: dst.path) {
-                try fm.removeItem(at: dst)
-            }
-            try fm.copyItem(at: src, to: dst)
-        }
-        if let wineUnix = [
-            paths.runtimeDirectory(id: try installedInfo().id).appendingPathComponent("lib/wine/x86_64-unix", isDirectory: true),
-            paths.runtimeDirectory(id: try installedInfo().id).appendingPathComponent("usr/local/lib/wine/x86_64-unix", isDirectory: true)
-        ].first(where: { fm.fileExists(atPath: $0.path) }) {
-            let so = overlayRoot.appendingPathComponent("x86_64-unix/winemetal.so")
-            if fm.fileExists(atPath: so.path) {
-                let dst = wineUnix.appendingPathComponent("winemetal.so")
-                if fm.fileExists(atPath: dst.path) { try fm.removeItem(at: dst) }
-                try fm.copyItem(at: so, to: dst)
-            }
-        }
-    }
-
-    public static func mergeDxmtBuiltinIntoWine(runtimeRoot: URL, progress: ((String) -> Void)? = nil) throws {
-        let fm = FileManager.default
-        guard let dxmtRoot = resolveDLLPathRoot(runtimeRoot.appendingPathComponent("overlays/dxmt", isDirectory: true)) else {
-            return
-        }
-        let wineLib = [
-            runtimeRoot.appendingPathComponent("lib/wine", isDirectory: true),
-            runtimeRoot.appendingPathComponent("usr/local/lib/wine", isDirectory: true)
-        ].first(where: { fm.fileExists(atPath: $0.path) })
-        guard let wineLib else { return }
-
-        let pairs: [(String, String)] = [
-            ("x86_64-windows", "x86_64-windows"),
-            ("i386-windows", "i386-windows"),
-            ("x86_64-unix", "x86_64-unix")
-        ]
-        for (srcName, dstName) in pairs {
-            let src = dxmtRoot.appendingPathComponent(srcName, isDirectory: true)
-            let dst = wineLib.appendingPathComponent(dstName, isDirectory: true)
-            guard fm.fileExists(atPath: src.path) else { continue }
-            try fm.createDirectory(at: dst, withIntermediateDirectories: true)
-            let files = try fm.contentsOfDirectory(at: src, includingPropertiesForKeys: nil)
-            for file in files {
-                let target = dst.appendingPathComponent(file.lastPathComponent)
-                if fm.fileExists(atPath: target.path) {
-                    try fm.removeItem(at: target)
+        let windows = paths.bottlePrefix(id: bottleId).appendingPathComponent("drive_c/windows", isDirectory: true)
+        for (source, target) in [("x86_64-windows", "system32"), ("i386-windows", "syswow64")] {
+            let folder = windows.appendingPathComponent(target, isDirectory: true)
+            guard fm.fileExists(atPath: folder.path) else { continue }
+            for name in RuntimeVariants.overlaidDLLs + ["winemetal.dll"] {
+                let src = overlayRoot.appendingPathComponent(source).appendingPathComponent(name)
+                let dst = folder.appendingPathComponent(name)
+                guard fm.fileExists(atPath: src.path),
+                      !fm.contentsEqual(atPath: src.path, andPath: dst.path) else { continue }
+                if fm.fileExists(atPath: dst.path) {
+                    try fm.removeItem(at: dst)
                 }
-                try fm.copyItem(at: file, to: target)
+                try fm.copyItem(at: src, to: dst)
             }
         }
-        progress?("merged dxmt into wine lib")
     }
 
     public static func verifyMacdrvFunctions(runtimeRoot: URL) throws {

@@ -12,6 +12,9 @@ public enum MacGamerError: Error, LocalizedError, Equatable {
     case bottleBroken(String)
     case steamPathMissing
     case steamPathInvalid(String)
+    case steamNeedsRestart
+    case steamGameRunning
+    case steamShutdownTimedOut
     case gptkNotCapable
     case gptkPayloadInvalid(String)
     case gptkNotImported
@@ -48,6 +51,12 @@ public enum MacGamerError: Error, LocalizedError, Equatable {
             return "Путь к Steam не указан. Выполните: macgamer steam use <path>"
         case .steamPathInvalid(let path):
             return "Неверный путь к Steam: \(path)"
+        case .steamNeedsRestart:
+            return "Steam открыт с другими настройками запуска. Закройте его или добавьте --restart-steam"
+        case .steamGameRunning:
+            return "Steam открыт с другими настройками запуска. Закройте запущенную игру и повторите"
+        case .steamShutdownTimedOut:
+            return "Steam не закрылся. Закройте его вручную и повторите"
         case .gptkNotCapable:
             return "Текущий Wine не помечен gptkCapable. Бэкенд d3dmetal недоступен"
         case .gptkPayloadInvalid(let detail):

@@ -79,12 +79,18 @@ public enum SetupGuide {
         )
     }
 
-    public static func status(doctor: DoctorReport, bottles: [BottleConfig]) -> SetupStatus {
-        status(doctor: doctor, steamConfigured: isSteamConfigured(bottles))
+    public static func status(doctor: DoctorReport, bottles: [BottleConfig], paths: AppPaths) -> SetupStatus {
+        let installed = bottles.contains { isSteamInstalled($0, paths: paths) }
+        var status = status(doctor: doctor, steamConfigured: installed)
+        if status.step == .steam, isSteamConfigured(bottles) {
+            status.title = "Установите Steam"
+            status.detail = "Пройдите установщик Steam, войдите в аккаунт и установите игру. Если после загрузки окно Steam останется чёрным, закройте Steam и откройте его из MacGamer."
+        }
+        return status
     }
 
-    public static func services(doctor: DoctorReport, bottles: [BottleConfig]) -> [ServiceStatus] {
-        services(doctor: doctor, steamConfigured: isSteamConfigured(bottles))
+    public static func services(doctor: DoctorReport, bottles: [BottleConfig], paths: AppPaths) -> [ServiceStatus] {
+        services(doctor: doctor, steamConfigured: bottles.contains { isSteamInstalled($0, paths: paths) })
     }
 
     public static func services(doctor: DoctorReport, steamConfigured: Bool) -> [ServiceStatus] {
@@ -144,6 +150,14 @@ public enum SetupGuide {
                 health: d3dHealth
             )
         ]
+    }
+
+    /// Choosing SteamSetup.exe only configures the bottle; Steam is ready once steam.exe exists.
+    public static func isSteamInstalled(_ bottle: BottleConfig, paths: AppPaths) -> Bool {
+        guard bottle.role == .steam, let path = bottle.steamExePath, !path.isEmpty else { return false }
+        let isInstaller = URL(fileURLWithPath: path).lastPathComponent.lowercased() == "steamsetup.exe"
+        let steam = isInstaller ? paths.installedSteam(bottleId: bottle.id).path : path
+        return FileManager.default.fileExists(atPath: steam)
     }
 
     public static func isSteamConfigured(_ bottles: [BottleConfig]) -> Bool {

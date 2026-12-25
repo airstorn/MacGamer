@@ -5,69 +5,83 @@ import LauncherCore
 import SwiftUI
 import UniformTypeIdentifiers
 
+enum SteamAction: Sendable {
+    /// Ask before restarting a Steam that uses other launch settings.
+    case check
+    case restart
+    /// Launch through the running Steam as it is.
+    case keep
+}
+
+private enum LaunchOutcome: Sendable {
+    case launched(LaunchCommand)
+    case needsRestart
+}
+
 @MainActor
 final class AppModel: ObservableObject {
-    @Published var doctorText: String = ""
+    private static let selectionKey = "selectedGame"
+    /// Steam lists its shared redistributables as an app, but nobody plays them.
+    private static let hiddenApps: Set<Int> = [228980]
+
     @Published var games: [GameEntry] = []
     @Published var bottles: [BottleConfig] = []
-    @Published var status: String = ""
-    @Published var selectedLogSummary: String = ""
-    @Published var steamPathInput: String = ""
+    @Published var message: String = ""
     @Published var errorText: String = ""
-    @Published var selectedGameId: String?
+    @Published var selectedGameId: String? {
+        didSet { UserDefaults.standard.set(selectedGameId, forKey: Self.selectionKey) }
+    }
     @Published var setupStatus = SetupStatus(step: .runtime, title: "", detail: "")
     @Published var serviceStatuses: [ServiceStatus] = []
     @Published var isBusy = false
+    @Published var isLaunching = false
+    @Published var restartRequest: GameEntry?
     @Published var progressText = ""
     @Published var iconEpoch = 0
 
-    let paths = AppPaths()
+    let paths: AppPaths
     private var iconImages: [Int: NSImage] = [:]
     private var iconMisses = Set<Int>()
     private var iconTasks: [Int: Task<Data?, Never>] = [:]
+    private var messageTask: Task<Void, Never>?
     private let libraryStore: LibraryStore
     private let bottleStore: BottleStore
     private let steamLibrary: SteamLibrary
     private let planner: LaunchPlanner
 
-    init() {
+    init(paths: AppPaths = AppPaths()) {
+        self.paths = paths
         libraryStore = LibraryStore(paths: paths)
         bottleStore = BottleStore(paths: paths)
         steamLibrary = SteamLibrary(paths: paths)
         planner = LaunchPlanner(paths: paths)
+        selectedGameId = UserDefaults.standard.string(forKey: Self.selectionKey)
         refresh()
         startWatching()
     }
 
-    func refresh() {
-        let doctor = Doctor(paths: paths)
-        doctorText = doctor.formattedReport()
-        bottles = (try? bottleStore.list()) ?? []
-        games = (try? libraryStore.load().games) ?? []
-        let report = doctor.report()
-        setupStatus = SetupGuide.status(doctor: report, bottles: bottles)
-        serviceStatuses = SetupGuide.services(doctor: report, bottles: bottles)
-        if let steam = bottles.first(where: { $0.role == .steam }), let path = steam.steamExePath {
-            steamPathInput = path
-        }
-    }
+    var installedGames: [GameEntry] { games.filter { $0.installState != .missing } }
+    var missingGames: [GameEntry] { games.filter { $0.installState == .missing } }
+    var steamBottle: BottleConfig? { bottles.first { $0.role == .steam } }
+    var isGPTKImported: Bool { serviceStatuses.contains { $0.id == "d3dmetal" && $0.health == .ok } }
 
-    func useSteamPath() {
-        do {
-            let bottle = try steamLibrary.use(path: steamPathInput)
-            status = "Steam сохранён"
-            errorText = ""
-            _ = bottle
-            refresh()
-            startWatching()
-        } catch {
-            errorText = Diagnostics.explain(error)
+    func refresh() {
+        let report = Doctor(paths: paths).report()
+        bottles = (try? bottleStore.list()) ?? []
+        games = ((try? libraryStore.load().games) ?? [])
+            .filter { !Self.hiddenApps.contains($0.steamAppId ?? 0) }
+            .sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+        setupStatus = SetupGuide.status(doctor: report, bottles: bottles, paths: paths)
+        serviceStatuses = SetupGuide.services(doctor: report, bottles: bottles, paths: paths)
+        if selectedGame == nil {
+            selectedGameId = (installedGames.first ?? missingGames.first)?.id
         }
     }
 
     func chooseSteamFile() {
         let panel = NSOpenPanel()
-        panel.title = "Выберите SteamSetup.exe или steam.exe"
+        panel.message = "Выберите SteamSetup.exe или steam.exe"
+        panel.prompt = "Выбрать"
         panel.canChooseFiles = true
         panel.canChooseDirectories = false
         panel.allowsMultipleSelection = false
@@ -78,8 +92,47 @@ final class AppModel: ObservableObject {
         guard panel.runModal() == .OK, let url = panel.url else {
             return
         }
-        steamPathInput = url.path
-        useSteamPath()
+        useSteam(at: url.path)
+    }
+
+    /// The first call creates the bottle, which takes Wine about half a minute.
+    func useSteam(at path: String) {
+        guard !isBusy else { return }
+        isBusy = true
+        progressText = "Подготовка Windows-окружения…"
+        errorText = ""
+        let library = steamLibrary
+        Task {
+            do {
+                _ = try await Task.detached { try library.use(path: path) }.value
+                finishBusy()
+                startWatching()
+                if setupStatus.step == .steam {
+                    openSteam()
+                }
+            } catch {
+                finishBusy()
+                errorText = Diagnostics.explain(error)
+            }
+        }
+    }
+
+    private func finishBusy() {
+        isBusy = false
+        progressText = ""
+        refresh()
+    }
+
+    /// Shows a short confirmation that disappears on its own.
+    private func show(_ text: String) {
+        messageTask?.cancel()
+        message = text
+        messageTask = Task {
+            try? await Task.sleep(for: .seconds(12))
+            if !Task.isCancelled {
+                message = ""
+            }
+        }
     }
 
     func installRosetta() {
@@ -92,12 +145,9 @@ final class AppModel: ObservableObject {
                 try await Task.detached {
                     try RosettaInstaller.install()
                 }.value
-                isBusy = false
-                progressText = ""
-                refresh()
+                finishBusy()
             } catch {
-                isBusy = false
-                progressText = ""
+                finishBusy()
                 errorText = Diagnostics.explain(error)
             }
         }
@@ -106,7 +156,7 @@ final class AppModel: ObservableObject {
     func installRuntime() {
         guard !isBusy else { return }
         isBusy = true
-        progressText = "Установка среды запуска…"
+        progressText = "Установка Wine…"
         errorText = ""
         let paths = self.paths
         Task {
@@ -114,39 +164,30 @@ final class AppModel: ObservableObject {
                 try await Self.runInstall(paths: paths) { text in
                     await self.updateProgress(text)
                 }
-                isBusy = false
-                progressText = ""
-                status = "Среда запуска установлена"
-                refresh()
+                finishBusy()
             } catch {
-                isBusy = false
-                progressText = ""
+                finishBusy()
                 errorText = Diagnostics.explain(error)
             }
         }
     }
 
     func openSteam() {
-        do {
-            let command = try planner.planSteamOpen()
-            _ = try ProcessLauncher().run(command, wait: false)
-            status = "Steam запущен"
-            errorText = ""
-            selectedLogSummary = (try? Diagnostics.summarizeLog(at: command.logPath)) ?? ""
-        } catch {
-            errorText = Diagnostics.explain(error)
+        let installing = setupStatus.step == .steam
+        launch(installing ? "Установщик откроется через несколько секунд" : "Steam откроется через несколько секунд") {
+            try $0.planSteamOpen()
         }
     }
 
     func syncSteam() {
         do {
-            games = try steamLibrary.sync()
+            _ = try steamLibrary.sync()
             iconImages.removeAll()
             iconMisses.removeAll()
             iconEpoch += 1
-            status = "Библиотека обновлена: \(games.count)"
             errorText = ""
             refresh()
+            show("Библиотека обновлена")
         } catch {
             errorText = Diagnostics.explain(error)
         }
@@ -186,20 +227,75 @@ final class AppModel: ObservableObject {
         return image
     }
 
-    func play(_ game: GameEntry) {
+    func play(_ game: GameEntry, steam: SteamAction = .check) {
         guard let appId = game.steamAppId else {
             errorText = "У игры нет steamAppId"
             return
         }
-        do {
-            let command = try planner.planSteamLaunch(appId: appId, bottleId: game.bottleId)
-            _ = try ProcessLauncher().run(command, wait: false)
-            status = "Запуск \(game.name)"
-            errorText = ""
-            selectedLogSummary = (try? Diagnostics.summarizeLog(at: command.logPath)) ?? ""
-        } catch {
-            errorText = Diagnostics.explain(error)
+        let bottleId = game.bottleId
+        launch("Окно игры откроется через несколько секунд", steam: steam, game: game) { planner in
+            try planner.planSteamLaunch(appId: appId, bottleId: bottleId)
         }
+    }
+
+    /// Preparing a runtime clone and restarting Steam both block, so neither runs on the main thread.
+    private func launch(
+        _ text: String,
+        steam: SteamAction = .keep,
+        game: GameEntry? = nil,
+        plan: @escaping @Sendable (LaunchPlanner) throws -> LaunchCommand
+    ) {
+        guard !isLaunching else { return }
+        isLaunching = true
+        errorText = ""
+        messageTask?.cancel()
+        message = steam == .restart ? "Перезапускаем Steam…" : ""
+        let planner = self.planner
+        Task {
+            defer { isLaunching = false }
+            do {
+                let outcome = try await Task.detached {
+                    try Self.run(planner: planner, steam: steam, plan: plan)
+                }.value
+                switch outcome {
+                case .launched(let command):
+                    show(launchMessage(text, command: command))
+                case .needsRestart:
+                    restartRequest = game
+                }
+            } catch {
+                message = ""
+                errorText = Diagnostics.explain(error)
+            }
+        }
+    }
+
+    nonisolated private static func run(
+        planner: LaunchPlanner,
+        steam: SteamAction,
+        plan: (LaunchPlanner) throws -> LaunchCommand
+    ) throws -> LaunchOutcome {
+        var command = try plan(planner)
+        let session = SteamSession(planner: planner)
+        if steam != .keep {
+            switch session.state(for: command) {
+            case .ready:
+                break
+            case .gameRunning:
+                throw MacGamerError.steamGameRunning
+            case .needsRestart:
+                guard steam == .restart else { return .needsRestart }
+                try session.shutdown()
+                command = try plan(planner)
+            }
+        }
+        _ = try ProcessLauncher().run(command, wait: false)
+        return .launched(command)
+    }
+
+    private func launchMessage(_ text: String, command: LaunchCommand) -> String {
+        guard command.environment[WineSync.variable] == "0" else { return text }
+        return text + ". Чтобы игры меньше тормозили, полностью закройте Steam и откройте его снова"
     }
 
     func setBackend(_ backend: GraphicsBackend) {
@@ -209,7 +305,6 @@ final class AppModel: ObservableObject {
         }
         do {
             try bottleStore.setBackend(id: steam.id, backend: backend)
-            status = "\(backend.displayName) применится после перезапуска Steam"
             errorText = ""
             refresh()
         } catch {
@@ -221,26 +316,21 @@ final class AppModel: ObservableObject {
         games.first(where: { $0.id == selectedGameId })
     }
 
-    func isServiceBusy(_ service: ServiceStatus) -> Bool {
-        guard isBusy else { return false }
-        switch service.id {
-        case "rosetta":
-            return setupStatus.step == .rosetta
-        case "runtime":
-            return setupStatus.step == .runtime
-        case "steam":
-            return setupStatus.step == .steam
-        default:
-            return false
-        }
-    }
-
     func effectiveBackend(for game: GameEntry) -> GraphicsBackend {
         if let backend = game.backend {
             return backend
         }
-        let bottleBackend = bottles.first(where: { $0.id == game.bottleId })?.backend ?? .dxmt
-        return bottleBackend == .wined3d ? .dxmt : bottleBackend
+        return defaultBackend
+    }
+
+    /// The planner never opens Steam itself with WineD3D, so that choice falls back to DXMT here too.
+    var defaultBackend: GraphicsBackend {
+        let backend = steamBottle?.backend ?? .dxmt
+        return backend == .wined3d ? .dxmt : backend
+    }
+
+    func backendChoices(including current: GraphicsBackend?) -> [GraphicsBackend] {
+        GraphicsBackend.allCases.filter { $0 != .d3dmetal || isGPTKImported || $0 == current }
     }
 
     func setGameBackend(_ backend: GraphicsBackend?, for game: GameEntry) {
@@ -251,7 +341,6 @@ final class AppModel: ObservableObject {
                 resetBackend: backend == nil
             )
             errorText = ""
-            status = "Настройки \(game.name) сохранены"
             refresh()
         } catch {
             errorText = Diagnostics.explain(error)
@@ -262,7 +351,6 @@ final class AppModel: ObservableObject {
         do {
             _ = try libraryStore.updateLaunchSettings(id: game.id, hud: hud)
             errorText = ""
-            status = "Настройки \(game.name) сохранены"
             refresh()
         } catch {
             errorText = Diagnostics.explain(error)
@@ -277,34 +365,28 @@ final class AppModel: ObservableObject {
                 resetDesktop: desktop == nil
             )
             errorText = ""
-            status = "Настройки \(game.name) сохранены"
             refresh()
         } catch {
             errorText = Diagnostics.explain(error)
         }
     }
 
-    func showLatestLog(for game: GameEntry) {
+    func latestLog(for game: GameEntry) -> URL? {
         let dir = paths.logDirectory(gameId: game.source == .steam
             ? "steam-\(game.steamAppId ?? 0)"
             : game.id)
-        let files = (try? FileManager.default.contentsOfDirectory(
-            at: dir,
-            includingPropertiesForKeys: [.contentModificationDateKey]
-        )) ?? []
-        let latest = files
-            .filter { $0.pathExtension == "log" }
-            .sorted { lhs, rhs in
-                let left = (try? lhs.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
-                let right = (try? rhs.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
-                return left > right
-            }
-            .first
-        guard let latest else {
-            selectedLogSummary = "Лог не найден"
-            return
-        }
-        selectedLogSummary = (try? Diagnostics.summarizeLog(at: latest.path)) ?? "Не удалось прочитать лог"
+        let files = (try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil)) ?? []
+        // Log names start with an ISO 8601 date, so the last name is the newest log.
+        return files.filter { $0.pathExtension == "log" }.max { $0.lastPathComponent < $1.lastPathComponent }
+    }
+
+    func hero(for game: GameEntry) async -> NSImage? {
+        guard let appId = game.steamAppId else { return nil }
+        let roots = steamRoots(for: game)
+        let data = await Task.detached {
+            GameIcons.hero(appId: appId, steamRoots: roots).flatMap { try? Data(contentsOf: $0) }
+        }.value
+        return data.flatMap(NSImage.init(data:))
     }
 
     private func steamRoots(for game: GameEntry) -> [URL] {

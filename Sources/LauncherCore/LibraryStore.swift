@@ -81,6 +81,7 @@ public final class LibraryStore: @unchecked Sendable {
                 if !game.arguments.isEmpty {
                     existing.arguments = game.arguments
                 }
+                guard existing != doc.games[index] else { return }
                 doc.games[index] = existing
             } else {
                 doc.games.append(game)

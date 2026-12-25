@@ -32,7 +32,7 @@ public enum BackendOverlay {
             var extra: [String: String] = [:]
             if hud { extra["DXVK_HUD"] = "1" }
             return BackendEnvironment(
-                overrides: "d3d11=b,d3d10=b,d3d10core=b,d3d10_1=b,d3d9=b,dxgi=b",
+                overrides: "d3d11=b;d3d10=b;d3d10core=b;d3d10_1=b;d3d9=b;dxgi=b",
                 dllPathPrepend: overlayURL.path,
                 extra: extra
             )
@@ -54,7 +54,7 @@ public enum BackendOverlay {
             )
         case .wined3d:
             return BackendEnvironment(
-                overrides: "d3d11=b,d3d10=b,d3d9=b,dxgi=b",
+                overrides: "d3d11=b;d3d10=b;d3d10core=b;d3d9=b;dxgi=b",
                 dllPathPrepend: nil,
                 extra: [:]
             )

@@ -64,6 +64,7 @@ MacGamerApp (UI)─┼── LauncherCore
 | Путь | Содержимое |
 | --- | --- |
 | `runtimes/<id>/` | Wine (winecx), overlays DXMT/DXVK, `runtime-info.json` |
+| `runtimes/<id>/variants/<backend>/` | клон Wine (APFS) с DLL одного бэкенда; создаётся при первом запуске, пересобирается при изменении runtime, overlay или GPTK |
 | `bottles/<uuid>/bottle.json` | конфиг бутылки |
 | `bottles/<uuid>/prefix/` | Wine prefix |
 | `library.json` | каталог игр |
@@ -86,8 +87,10 @@ MacGamerApp (UI)─┼── LauncherCore
 ### Env при запуске (LaunchPlanner)
 
 - `WINEPREFIX`, `WINELOADER`, `WINESERVER`, `WINEDEBUG=-all`
+- `WINEMSYNC=1` — синхронизация потоков без wineserver; `0`, если wineserver бутылки уже запущен без msync (иначе Wine завершится с кодом 1)
 - `WINEDLLOVERRIDES`, `WINEDLLPATH` (overlay + пути Wine)
-- `CX_ROOT` = корень runtime
+- `CX_ROOT` = корень варианта runtime для выбранного бэкенда
+- `MACGAMER_PROFILE` = бэкенд, HUD и стол; по нему видно, с какими настройками открыт Steam
 - `DYLD_FALLBACK_LIBRARY_PATH` = `lib64`/`lib` runtime + `/usr/local/lib`
 - `SSL_CERT_FILE` / `CURL_CA_BUNDLE` = системный CA bundle (если найден), для TLS Steam/Wine
 - Для DXMT: `DXMT_CONFIG`, `ROSETTA_ADVERTISE_AVX=1`
@@ -133,7 +136,7 @@ macgamer steam open [--dry-run]
 macgamer steam sync
 macgamer game set --app <id> [--backend dxmt|dxvk|d3dmetal|wined3d|bottle] [--hud on|off] [--desktop 1920x1080|off]
 macgamer run --exe <path> --bottle <id> [--backend …] [--hud|--no-hud] [--desktop 1920x1080|off] [--dry-run]
-macgamer run --app <steamAppId> [--backend …|bottle] [--hud|--no-hud] [--desktop 1920x1080|off] [--dry-run]
+macgamer run --app <steamAppId> [--backend …|bottle] [--hud|--no-hud] [--desktop 1920x1080|off] [--restart-steam] [--dry-run]
 macgamer backend set --bottle <id> --backend <name>
 macgamer deps vcrun2022 --bottle <id> [--installer <path>] [--dry-run]
 macgamer gptk import <dmg-or-lib-root>
@@ -145,6 +148,8 @@ macgamer log summarize <path>
 - Steam/игры не скачиваются утилитой.
 - `steam use` принимает `steam.exe` или `SteamSetup.exe` (после установки резолвится в prefix `…/Steam/steam.exe`).
 - Перед `steam open` / `run --app` применяется `SteamWebHelperFix` (`--disable-gpu --single-process`).
+- Открытый Steam запускает игры со своим окружением. Если его настройки отличаются, `run --app` завершается ошибкой, а с `--restart-steam` перезапускает Steam; GUI спрашивает. Во время игры Steam не перезапускается.
+- `steam open` запускает `SteamSetup.exe`, пока Steam не установлен в бутылке.
 - `run --app` не ждёт завершения процесса Steam; `run --exe` может ждать.
 - `game set` пишет бэкенд, HUD и виртуальный стол в `library.json`; флаги `run --backend/--hud/--no-hud/--desktop` действуют только на этот запуск.
 - Включённый стол добавляет `explorer /desktop=mg-<appid>,WxH` перед программой. `steam open` стол не использует.
@@ -153,8 +158,8 @@ macgamer log summarize <path>
 ## 8. Графический пайплайн (DXMT)
 
 1. `LaunchPlanner` выбирает бэкенд и overlay.
-2. Для `dxmt`: копирует `d3d11/dxgi/d3d10core/winemetal.dll` в `prefix/drive_c/windows/system32`, `winemetal.so` в unix-lib Wine.
-3. Env: `WINEDLLOVERRIDES=d3d11=n,b;…`, `WINEDLLPATH` (overlay + `lib/wine/…`), `DXMT_CONFIG`, `CX_ROOT` = корень runtime, `ROSETTA_ADVERTISE_AVX=1`, `DYLD_FALLBACK_LIBRARY_PATH` на `lib`/`lib64` runtime.
+2. Wine ищет встроенные DLL сначала в своём `lib/wine` и только потом в `WINEDLLPATH`, поэтому DLL бэкенда кладутся в `lib/wine` варианта. Для `dxmt` они также копируются в `system32` и `syswow64`: без файла в prefix Wine не найдёт `winemetal.dll`.
+3. Env: `WINEDLLOVERRIDES=d3d11=n,b;…`, `WINEDLLPATH` (overlay + `lib/wine/…`), `DXMT_CONFIG`, `CX_ROOT` = корень варианта, `ROSETTA_ADVERTISE_AVX=1`, `DYLD_FALLBACK_LIBRARY_PATH` на `lib`/`lib64` runtime.
 4. Критерий успеха для DX11-игры: в `Player.log` (или аналоге) есть инициализация D3D11 без `InitializeEngineGraphics failed` / `Failed to create metal view`.
 
 ## 9. Steam-библиотека

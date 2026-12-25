@@ -32,6 +32,10 @@ public struct AppPaths: Sendable {
         bottleDirectory(id: id).appendingPathComponent("prefix", isDirectory: true)
     }
 
+    public func installedSteam(bottleId: String) -> URL {
+        bottlePrefix(id: bottleId).appendingPathComponent("drive_c/Program Files (x86)/Steam/steam.exe")
+    }
+
     public func bottleConfig(id: String) -> URL {
         bottleDirectory(id: id).appendingPathComponent("bottle.json")
     }

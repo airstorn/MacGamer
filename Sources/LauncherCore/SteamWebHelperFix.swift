@@ -13,6 +13,12 @@ public enum SteamWebHelperFix {
             steamDirectory.appendingPathComponent("bin/cef/cef.win7x64", isDirectory: true)
         ]
         let fm = FileManager.default
+        // Steam.cfg stops the bootstrapper, so a fresh install must download its client first.
+        guard cefRoots.contains(where: { root in
+            ["steamwebhelper.exe", "steamwebhelper.real.exe"].contains {
+                fm.fileExists(atPath: root.appendingPathComponent($0).path)
+            }
+        }) else { return }
         for root in cefRoots {
             let helper = root.appendingPathComponent("steamwebhelper.exe")
             let real = root.appendingPathComponent("steamwebhelper.real.exe")
@@ -43,7 +49,7 @@ public enum SteamWebHelperFix {
     }
 
     private static func shimURL() -> URL? {
-        if let bundled = Bundle.module.url(forResource: shimResourceName, withExtension: "exe") {
+        if let bundled = Resources.bundle.url(forResource: shimResourceName, withExtension: "exe") {
             return bundled
         }
         let candidates = [
@@ -54,7 +60,7 @@ public enum SteamWebHelperFix {
                 .deletingLastPathComponent()
                 .deletingLastPathComponent()
                 .appendingPathComponent("tools/steamwebhelper-shim/steamwebhelper_shim.exe"),
-            Bundle.module.bundleURL
+            Resources.bundle.bundleURL
                 .appendingPathComponent("Contents/Resources/steamwebhelper_shim.exe")
         ]
         for url in candidates where FileManager.default.fileExists(atPath: url.path) {
